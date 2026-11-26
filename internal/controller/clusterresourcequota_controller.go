@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"slices"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -15,9 +14,7 @@ import (
 	"github.com/powerhome/pac-quota-controller/pkg/kubernetes/objectcount"
 	"github.com/powerhome/pac-quota-controller/pkg/kubernetes/pod"
 	"github.com/powerhome/pac-quota-controller/pkg/kubernetes/quota"
-	"github.com/powerhome/pac-quota-controller/pkg/kubernetes/services"
-	"github.com/powerhome/pac-quota-controller/pkg/kubernetes/storage"
-	"github.com/powerhome/pac-quota-controller/pkg/kubernetes/usage"
+	"github.com/powerhome/pac-quota-controller/pkg/kubernetes/trial"
 	"github.com/powerhome/pac-quota-controller/pkg/metrics"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
@@ -315,70 +312,11 @@ func percentOfHard(used, hard resource.Quantity) float64 {
 	return used.AsApproximateFloat64() / hard.AsApproximateFloat64()
 }
 
-// calculateAndAggregateUsage walks each namespace once, lists only the resource
-// kinds the CRQ tracks, and computes per-resource usage off the in-memory slices.
-func (r *ClusterResourceQuotaReconciler) calculateAndAggregateUsage(
-	ctx context.Context,
-	crq *quotav1alpha1.ClusterResourceQuota,
-	namespaces []string,
-) (quotav1alpha1.ResourceList, []quotav1alpha1.ResourceQuotaStatusByNamespace, error) {
-	r.logger.Debug("Calculating resource usage", zap.String("crq_name", crq.Name))
-	timer := prometheus.NewTimer(metrics.QuotaAggregationDuration.WithLabelValues(crq.Name))
-	defer timer.ObserveDuration()
-
-	totalUsage := make(quotav1alpha1.ResourceList, len(crq.Spec.Hard))
-	usageByNamespace := make([]quotav1alpha1.ResourceQuotaStatusByNamespace, len(namespaces))
-	kinds := r.classifyKindsNeeded(crq.Spec.Hard)
-
-	for i, nsName := range namespaces {
-		usageByNamespace[i] = quotav1alpha1.ResourceQuotaStatusByNamespace{
-			Namespace: nsName,
-			Status:    quotav1alpha1.ResourceQuotaStatus{Used: make(quotav1alpha1.ResourceList)},
-		}
-
-		pods, svcs, pvcs, err := r.listNamespaceResources(ctx, nsName, kinds)
-		if err != nil {
-			return nil, nil, err
-		}
-
-		// Scopes constrain pods only; services/PVCs/object counts are never filtered.
-		pods, err = pod.FilterInScope(pods, crq.Spec.Scopes, crq.Spec.ScopeSelector)
-		if err != nil {
-			r.EventRecorder.InvalidScopeSelector(crq, err)
-			return nil, nil, fmt.Errorf("invalid scope selector: %w", err)
-		}
-
-		var pvcsByClass map[string][]corev1.PersistentVolumeClaim
-		if kinds.storageClasses {
-			pvcsByClass = bucketPVCsByStorageClass(pvcs)
-		}
-
-		for resourceName := range crq.Spec.Hard {
-			stepStart := time.Now()
-			used, err := r.computeNamespaceResourceUsage(
-				ctx, nsName, resourceName, pods, svcs, pvcs, pvcsByClass,
-			)
-			metrics.QuotaAggregationStepDuration.
-				WithLabelValues(crq.Name, r.aggregationStepForResource(resourceName)).
-				Observe(time.Since(stepStart).Seconds())
-			if err != nil {
-				return nil, nil, err
-			}
-
-			usageByNamespace[i].Status.Used[resourceName] = used
-			q := totalUsage[resourceName]
-			q.Add(used)
-			totalUsage[resourceName] = q
-		}
-	}
-
-	r.logger.Debug("Usage calculation finished.")
-	return totalUsage, usageByNamespace, nil
-}
-
 // namespaceKinds enumerates the kinds of namespaced resources a CRQ requires
 // listing. storageClasses is true when any *.storageclass.storage.k8s.io/* key
-// is present, so the controller knows to bucket PVCs by class once per namespace.
+// is present, so the controller knows to bucket PVCs by class once per
+// namespace. It mirrors trial.NamespaceKinds with lowercase fields to keep the
+// controller package's historical test surface unchanged.
 type namespaceKinds struct {
 	pods           bool
 	services       bool
@@ -386,26 +324,70 @@ type namespaceKinds struct {
 	storageClasses bool
 }
 
-func (r *ClusterResourceQuotaReconciler) classifyKindsNeeded(hard quotav1alpha1.ResourceList) namespaceKinds {
-	var k namespaceKinds
-	for resourceName := range hard {
-		resourceStr := string(resourceName)
-		switch {
-		case usage.PodEligibleResources[resourceName]:
-			k.pods = true
-		case usage.ServiceResources[resourceName]:
-			k.services = true
-		case usage.PVCResources[resourceName]:
-			k.pvcs = true
-		case r.isComputeResource(resourceName):
-			k.pods = true
-		case strings.HasSuffix(resourceStr, ".storageclass.storage.k8s.io/requests.storage"),
-			strings.HasSuffix(resourceStr, ".storageclass.storage.k8s.io/persistentvolumeclaims"):
-			k.pvcs = true
-			k.storageClasses = true
-		}
+func (k namespaceKinds) toTrialKinds() trial.NamespaceKinds {
+	return trial.NamespaceKinds{
+		Pods:           k.pods,
+		Services:       k.services,
+		PVCs:           k.pvcs,
+		StorageClasses: k.storageClasses,
 	}
-	return k
+}
+
+// usageCalculator builds the shared usage calculator with the reconciler's
+// metric and event hooks. Both the reconcile loop and the CRQ trial endpoint
+// aggregate through the trial package, so the two paths can never drift in
+// how they measure usage. The trial service constructs its calculator without
+// these hooks, so trial calls never emit steady-state metrics or events.
+func (r *ClusterResourceQuotaReconciler) usageCalculator() *trial.Calculator {
+	return trial.NewCalculator(
+		r.Client,
+		r.ObjectCountCalculator,
+		r.logger,
+		trial.CalculatorOptions{
+			OnUnsupportedResource: func(resourceName corev1.ResourceName) {
+				metrics.QuotaUnsupportedResource.WithLabelValues(string(resourceName)).Inc()
+			},
+			ObserveStep: func(obs trial.StepObservation) {
+				metrics.QuotaAggregationStepDuration.
+					WithLabelValues(obs.CRQName, obs.Step).
+					Observe(obs.Elapsed.Seconds())
+			},
+			AggregationTimer: func(crqName string) *prometheus.Timer {
+				return prometheus.NewTimer(metrics.QuotaAggregationDuration.WithLabelValues(crqName))
+			},
+			PodFilter: func(pods []corev1.Pod, crq *quotav1alpha1.ClusterResourceQuota) ([]corev1.Pod, error) {
+				filtered, err := pod.FilterInScope(pods, crq.Spec.Scopes, crq.Spec.ScopeSelector)
+				if err != nil {
+					// Preserve the reconciler's InvalidScopeSelector event for a
+					// spec that bypassed admission; the read-only trial path has
+					// no filter and therefore can never emit this event.
+					r.EventRecorder.InvalidScopeSelector(crq, err)
+					return nil, fmt.Errorf("invalid scope selector: %w", err)
+				}
+				return filtered, nil
+			},
+		},
+	)
+}
+
+// calculateAndAggregateUsage walks each namespace once, lists only the resource
+// kinds the CRQ tracks, and computes per-resource usage off the in-memory slices.
+func (r *ClusterResourceQuotaReconciler) calculateAndAggregateUsage(
+	ctx context.Context,
+	crq *quotav1alpha1.ClusterResourceQuota,
+	namespaces []string,
+) (quotav1alpha1.ResourceList, []quotav1alpha1.ResourceQuotaStatusByNamespace, error) {
+	return r.usageCalculator().Aggregate(ctx, crq, namespaces)
+}
+
+func (r *ClusterResourceQuotaReconciler) classifyKindsNeeded(hard quotav1alpha1.ResourceList) namespaceKinds {
+	k := r.usageCalculator().ClassifyKindsNeeded(hard)
+	return namespaceKinds{
+		pods:           k.Pods,
+		services:       k.Services,
+		pvcs:           k.PVCs,
+		storageClasses: k.StorageClasses,
+	}
 }
 
 func (r *ClusterResourceQuotaReconciler) listNamespaceResources(
@@ -413,49 +395,7 @@ func (r *ClusterResourceQuotaReconciler) listNamespaceResources(
 	nsName string,
 	kinds namespaceKinds,
 ) ([]corev1.Pod, []corev1.Service, []corev1.PersistentVolumeClaim, error) {
-	var pods []corev1.Pod
-	var svcs []corev1.Service
-	var pvcs []corev1.PersistentVolumeClaim
-
-	if kinds.pods {
-		list := &corev1.PodList{}
-		if err := r.List(ctx, list, client.InNamespace(nsName)); err != nil {
-			return nil, nil, nil, fmt.Errorf("failed to list pods in namespace %s: %w", nsName, err)
-		}
-		pods = list.Items
-	}
-	if kinds.services {
-		list := &corev1.ServiceList{}
-		if err := r.List(ctx, list, client.InNamespace(nsName)); err != nil {
-			return nil, nil, nil, fmt.Errorf("failed to list services in namespace %s: %w", nsName, err)
-		}
-		svcs = list.Items
-	}
-	if kinds.pvcs {
-		list := &corev1.PersistentVolumeClaimList{}
-		if err := r.List(ctx, list, client.InNamespace(nsName)); err != nil {
-			return nil, nil, nil, fmt.Errorf("failed to list pvcs in namespace %s: %w", nsName, err)
-		}
-		pvcs = list.Items
-	}
-	return pods, svcs, pvcs, nil
-}
-
-// bucketPVCsByStorageClass groups PVCs once per namespace so each storage-class
-// resource lookup is O(1) instead of a full PVC scan.
-func bucketPVCsByStorageClass(pvcs []corev1.PersistentVolumeClaim) map[string][]corev1.PersistentVolumeClaim {
-	if len(pvcs) == 0 {
-		return nil
-	}
-	buckets := make(map[string][]corev1.PersistentVolumeClaim, 4)
-	for i := range pvcs {
-		class := storage.PVCStorageClass(&pvcs[i])
-		if class == "" {
-			continue
-		}
-		buckets[class] = append(buckets[class], pvcs[i])
-	}
-	return buckets
+	return r.usageCalculator().ListNamespaceResources(ctx, nsName, kinds.toTrialKinds())
 }
 
 func (r *ClusterResourceQuotaReconciler) computeNamespaceResourceUsage(
@@ -467,81 +407,25 @@ func (r *ClusterResourceQuotaReconciler) computeNamespaceResourceUsage(
 	pvcs []corev1.PersistentVolumeClaim,
 	pvcsByClass map[string][]corev1.PersistentVolumeClaim,
 ) (resource.Quantity, error) {
-	switch resourceName {
-	case corev1.ResourceRequestsCPU,
-		corev1.ResourceRequestsMemory,
-		corev1.ResourceLimitsCPU,
-		corev1.ResourceLimitsMemory,
-		corev1.ResourcePods:
-		return pod.CalculateUsageFromPods(pods, resourceName), nil
-	case corev1.ResourceRequestsStorage:
-		return storage.CalculateStorageUsageFromPVCs(pvcs, resourceName), nil
-	case usage.ResourcePersistentVolumeClaims:
-		return storage.CalculatePVCCountUsageFromPVCs(pvcs), nil
-	case usage.ResourceServices,
-		usage.ResourceServicesLoadBalancers,
-		usage.ResourceServicesNodePorts:
-		return services.CalculateUsageFromServices(svcs, resourceName), nil
-	}
-
-	resourceStr := string(resourceName)
-	if class, ok := strings.CutSuffix(resourceStr, ".storageclass.storage.k8s.io/requests.storage"); ok {
-		return storage.CalculateStorageUsageFromPVCs(pvcsByClass[class], corev1.ResourceRequestsStorage), nil
-	}
-	if class, ok := strings.CutSuffix(resourceStr, ".storageclass.storage.k8s.io/persistentvolumeclaims"); ok {
-		return *resource.NewQuantity(int64(len(pvcsByClass[class])), resource.DecimalSI), nil
-	}
-
-	if r.isComputeResource(resourceName) {
-		return pod.CalculateUsageFromPods(pods, resourceName), nil
-	}
-	return r.calculateObjectCount(ctx, nsName, resourceName)
+	return r.usageCalculator().ComputeNamespaceResourceUsage(ctx, nsName, resourceName, pods, svcs, pvcs, pvcsByClass)
 }
 
 func (r *ClusterResourceQuotaReconciler) aggregationStepForResource(resourceName corev1.ResourceName) string {
-	switch resourceName {
-	case corev1.ResourceRequestsCPU,
-		corev1.ResourceRequestsMemory,
-		corev1.ResourceLimitsCPU,
-		corev1.ResourceLimitsMemory,
-		corev1.ResourcePods:
-		return "compute"
-	case corev1.ResourceRequestsStorage:
-		return "storage"
-	case usage.ResourceServices, usage.ResourceServicesLoadBalancers, usage.ResourceServicesNodePorts:
-		return "services"
-	default:
-		if r.isComputeResource(resourceName) {
-			return "compute_extended"
-		}
-		return "object_count"
-	}
+	return r.usageCalculator().AggregationStepForResource(resourceName)
 }
 
 // calculateObjectCount calculates the usage for object count quotas.
 func (r *ClusterResourceQuotaReconciler) calculateObjectCount(
 	ctx context.Context, ns string, resourceName corev1.ResourceName,
 ) (resource.Quantity, error) {
-	// Use the correct calculator for each resource type
-	if !usage.ObjectCountResources[resourceName] {
-		// CRQ tracks a resource we have no calculator for (typo or unsupported kind).
-		// Return zero to keep the rest of the reconcile working, but emit a Warn +
-		// metric so operators can detect the silent admit.
-		metrics.QuotaUnsupportedResource.WithLabelValues(string(resourceName)).Inc()
-		r.logger.Warn("Unsupported resource in CRQ; reporting zero usage",
-			zap.Stringer("resource", resourceName),
-			zap.String("namespace", ns),
-		)
-		return resource.MustParse("0"), nil
-	}
+	return r.usageCalculator().CalculateObjectCount(ctx, ns, resourceName)
+}
 
-	objectCount, err := r.ObjectCountCalculator.CalculateUsage(ctx, ns, resourceName)
-	if err != nil {
-		r.logger.Error("Failed to calculate object count usage",
-			zap.Error(err), zap.Stringer("resource", resourceName), zap.String("namespace", ns))
-		return resource.Quantity{}, err
-	}
-	return objectCount, nil
+// isComputeResource determines if a resource type should be calculated using
+// the compute calculator. This includes standard compute resources and
+// extended resources (hugepages, GPUs, etc.).
+func (r *ClusterResourceQuotaReconciler) isComputeResource(resourceName corev1.ResourceName) bool {
+	return r.usageCalculator().IsComputeResource(resourceName)
 }
 
 // updateStatus updates the status of the ClusterResourceQuota object.
@@ -623,33 +507,6 @@ func (r *ClusterResourceQuotaReconciler) findQuotasForObject(ctx context.Context
 	}
 
 	return nil
-}
-
-// isComputeResource determines if a resource type should be calculated using the compute calculator.
-// This includes standard compute resources and extended resources (hugepages, GPUs, etc.)
-func (r *ClusterResourceQuotaReconciler) isComputeResource(resourceName corev1.ResourceName) bool {
-	resourceStr := string(resourceName)
-
-	// Standard compute resources (already handled in switch above, but included for completeness)
-	switch resourceName {
-	case corev1.ResourceRequestsCPU, corev1.ResourceRequestsMemory, corev1.ResourceLimitsCPU, corev1.ResourceLimitsMemory,
-		corev1.ResourceRequestsEphemeralStorage, corev1.ResourceLimitsEphemeralStorage:
-		return true
-	}
-
-	// Extended resources patterns
-	// Hugepages resources follow the pattern "hugepages-<size>"
-	if strings.HasPrefix(resourceStr, "hugepages-") {
-		return true
-	}
-
-	// Extended resources start with request.
-	if strings.HasPrefix(resourceStr, "requests.") {
-		return true
-	}
-
-	// If we can't categorize it, assume it's not a compute resource
-	return false
 }
 
 // SetupWithManager sets up the controller with the Manager. It is a thin

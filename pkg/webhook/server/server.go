@@ -15,7 +15,9 @@ import (
 
 	"github.com/powerhome/pac-quota-controller/pkg/config"
 	"github.com/powerhome/pac-quota-controller/pkg/health"
+	"github.com/powerhome/pac-quota-controller/pkg/kubernetes/objectcount"
 	"github.com/powerhome/pac-quota-controller/pkg/kubernetes/quota"
+	"github.com/powerhome/pac-quota-controller/pkg/kubernetes/trial"
 	pkglogger "github.com/powerhome/pac-quota-controller/pkg/logger"
 	"github.com/powerhome/pac-quota-controller/pkg/metrics"
 	"github.com/powerhome/pac-quota-controller/pkg/ready"
@@ -44,6 +46,13 @@ type GinWebhookServer struct {
 
 	// Object count handler
 	objectCountHandler *v1alpha1.ObjectCountWebhook
+
+	// Read-only CRQ trial ("dry-run") handler.
+	trialHandler *trial.HTTPHandler
+
+	// config supplies exclusion settings shared with the reconciler so the
+	// trial resolves the same member set.
+	config *config.Config
 
 	k8sClient     kubernetes.Interface
 	runtimeClient client.Client
@@ -91,6 +100,7 @@ func NewGinWebhookServer(
 		readinessChecker: ready.NewSimpleReadinessChecker("webhook-server"),
 		k8sClient:        kubeClient,
 		runtimeClient:    runtimeClient,
+		config:           cfg,
 	}
 
 	// Setup routes
@@ -180,6 +190,21 @@ func (s *GinWebhookServer) setupRoutes() {
 
 	s.objectCountHandler = v1alpha1.NewObjectCountWebhook(crqClient, s.logger)
 	s.engine.POST("/validate-objectcount-v1", s.objectCountHandler.Handle)
+
+	// Read-only trial endpoint. Uses the same runtime client and exclusion
+	// configuration as the reconciler so a trial resolves the exact member set
+	// and usage a real apply would, without writing status, changing quota, or
+	// emitting events. When the runtime client is unavailable the trial
+	// service is still registered and reports the failure per request.
+	trialService := trial.NewService(
+		s.runtimeClient,
+		objectcount.NewObjectCountCalculator(s.runtimeClient, s.logger),
+		s.logger,
+		s.config.ExcludedNamespaces,
+		s.config.ExcludeNamespaceLabelKey,
+	)
+	s.trialHandler = trial.NewHTTPHandler(trialService, s.logger)
+	s.engine.POST(trial.TrialPath, s.trialHandler.Handle)
 
 }
 

@@ -15,6 +15,7 @@ The ClusterResourceQuota controller mimics the Kubernetes ResourceQuota mechanis
 - Support for storage resources (PVCs)
 - Support for ResourceQuota `scopes` and `scopeSelector` (pod-scoped quotas, see [docs/quota-scopes.md](docs/quota-scopes.md))
 - Per-CRQ enforcement mode: block over-quota requests, or admit and only report the violation (see [docs/enforcement-mode.md](docs/enforcement-mode.md))
+- Read-only trial/dry-run endpoint: evaluate a proposed CRQ against the live cluster to see which resources and members would be over limit, without mutating anything (see [docs/trial-dry-run.md](docs/trial-dry-run.md))
 - Automatic aggregation of resource usage across namespaces
 
 ## Usage
